@@ -20,6 +20,8 @@ The [One Billion Row Challenge](https://github.com/gunnarmorling/1brc) with [Tor
 | R9700: Java, TornadoVM 8.3.1 | **50.8 ms** | **139 ms** |
 | R9700: Java, TornadoVM develop + bit intrinsics | 52.9 ms | **132 ms** |
 
+The counting kernel itself takes 15.3 ms from Java too (Nsight Systems, 413 stations). It executes 2% fewer instructions than the hand-written one (Nsight Compute, on 100 million rows). The rest of the 16.4 ms is around it: 0.4 ms to merge the totals on the GPU, which the CUDA program leaves out, and the launches of the small kernels before and after it.
+
 **The whole process, timed as the challenge does** (`evaluate.sh`: hyperfine, 5 runs without a warm-up, mean without the fastest and the slowest):
 
 | | 413 stations | 10,000 stations |
