@@ -2,6 +2,7 @@ package onebrc;
 
 import uk.ac.manchester.tornado.api.KernelContext;
 import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
+import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 
@@ -42,6 +43,23 @@ final class Kernels {
         return (x - ONES) & ~x & HIGHS;
     }
 
+    /** Weights of the slot predictor: 16 x 4, 4, 4 and 1. */
+    static final int HIDDEN = 4;
+
+    /** The predictor on the first 16 bytes of a name: the same floats on the host and on the GPU. */
+    static int predict(FloatArray weights, long first, long second) {
+        float out = weights.get(17 * HIDDEN + HIDDEN);
+        for (int h = 0; h < HIDDEN; h++) {
+            float sum = weights.get(16 * HIDDEN + h);
+            for (int i = 0; i < 8; i++) {
+                sum += (byte) (first >>> (8 * i)) * (1f / 64) * weights.get(16 * h + i);
+                sum += (byte) (second >>> (8 * i)) * (1f / 64) * weights.get(16 * h + i + 8);
+            }
+            out += Math.max(sum, 0f) * weights.get(17 * HIDDEN + h);
+        }
+        return (int) (out * SLOTS) & (SLOTS - 1);
+    }
+
     /**
      * Reads every row. A work-group walks through its tiles of the text; in a tile, each thread takes the
      * rows that start in its stripe, so that neighbouring threads load neighbouring bytes. Groups
@@ -59,7 +77,7 @@ final class Kernels {
      * @param histogram [station][temperature]: rows, for the stations that are not shared
      * @param misses    rows whose name is not in the table; the host reads that text again for them
      */
-    static void count(KernelContext context, ByteArray text, LongArray range, LongArray heads, IntArray ids, LongArray names, LongArray totals, IntArray seen, IntArray histogram, IntArray misses, int stripe,
+    static void count(KernelContext context, ByteArray text, LongArray range, LongArray heads, IntArray ids, LongArray names, LongArray totals, IntArray seen, IntArray histogram, IntArray misses, FloatArray weights, int stripe,
             int tiles) {
         int[] shared = context.allocateIntLocalArray(4 * SHARED_STATIONS);
         int lane = context.localIdx;
@@ -131,9 +149,7 @@ final class Kernels {
                 int temperature = (int) ((size ^ sign) - sign);
                 at += (point >>> 3) + 3;
 
-                hash = ((hash ^ second) * MIX) ^ first;
-                hash = (hash ^ (hash >>> 32)) * MIX;
-                int slot = (int) (hash >>> (64 - SLOT_BITS));
+                int slot = predict(weights, first, second);
                 int station = -1;
                 int id = ids.get(slot);
                 while (id != 0 && station < 0) {

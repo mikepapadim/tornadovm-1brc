@@ -7,6 +7,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import uk.ac.manchester.tornado.api.types.arrays.FloatArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 
@@ -32,8 +33,24 @@ final class Stations {
     final LongArray heads = new LongArray(2 * SLOTS);
     final IntArray ids = new IntArray(SLOTS);
     final LongArray names = new LongArray(MOST * Kernels.NAME_WORDS);
+    final FloatArray weights = load();
+    /** Slots tried in vain, over all names. */
+    int probes;
     private final Map<Name, Integer> numbers = new HashMap<>();
     private final List<String> texts = new ArrayList<>();
+
+    private static FloatArray load() {
+        try {
+            String[] numbers = java.nio.file.Files.readString(java.nio.file.Path.of(System.getProperty("weights"))).trim().split("\\s+");
+            FloatArray weights = new FloatArray(numbers.length);
+            for (int i = 0; i < numbers.length; i++) {
+                weights.set(i, Float.parseFloat(numbers[i]));
+            }
+            return weights;
+        } catch (java.io.IOException e) {
+            throw new java.io.UncheckedIOException(e);
+        }
+    }
 
     int size() {
         return texts.size();
@@ -69,9 +86,10 @@ final class Stations {
         for (int i = 0; i < words.length; i++) {
             names.set(station * Kernels.NAME_WORDS + i, words[i]);
         }
-        int slot = slot(words, (name.length >>> 3) + 1);
+        int slot = Kernels.predict(weights, words[0], words[1]);
         while (ids.get(slot) != 0) {
             slot = (slot + 1) & (SLOTS - 1);
+            probes++;
         }
         heads.set(2 * slot, words[0]);
         heads.set(2 * slot + 1, words[1]);

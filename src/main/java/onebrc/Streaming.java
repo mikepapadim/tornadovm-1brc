@@ -175,8 +175,8 @@ final class Streaming {
             graphs[i + 1] = new TaskGraph("slot" + i) //
                     .consumeFromDevice("start", totals, seen, histogram, misses) //
                     .consumeFromDevice("table", stations.heads, stations.ids, stations.names) //
-                    .transferToDevice(DataTransferMode.EVERY_EXECUTION, slots[i].text, slots[i].range) //
-                    .task("count", Kernels::count, context, slots[i].text, slots[i].range, stations.heads, stations.ids, stations.names, totals, seen, histogram, misses, STRIPE, TILES) //
+                    .transferToDevice(DataTransferMode.EVERY_EXECUTION, slots[i].text, slots[i].range, stations.weights) //
+                    .task("count", Kernels::count, context, slots[i].text, slots[i].range, stations.heads, stations.ids, stations.names, totals, seen, histogram, misses, stations.weights, STRIPE, TILES) //
                     .transferToHost(DataTransferMode.EVERY_EXECUTION, misses).snapshot();
             grids.addWorkerGrid("slot" + i + ".count", InMemory.grid(groups * GROUP, GROUP));
         }

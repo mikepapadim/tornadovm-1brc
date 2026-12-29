@@ -60,13 +60,13 @@ final class InMemory {
                 String name = "brc" + i;
                 graphs[i + 1] = new TaskGraph(name) //
                         .consumeFromDevice("load", text, histogram) //
-                        .transferToDevice(DataTransferMode.FIRST_EXECUTION, range, stations.heads, stations.ids, stations.names) //
+                        .transferToDevice(DataTransferMode.FIRST_EXECUTION, range, stations.heads, stations.ids, stations.names, stations.weights) //
                         .transferToDevice(DataTransferMode.EVERY_EXECUTION, misses) //
                         .transferToDevice(DataTransferMode.FIRST_EXECUTION, totals, seen) //
                         .task("totals", Kernels::clearTotals, context, totals) //
                         .task("seen", Kernels::clear, context, seen) //
                         .task("histogram", Kernels::clear, context, histogram) //
-                        .task("count", Kernels::count, context, text, range, stations.heads, stations.ids, stations.names, totals, seen, histogram, misses, stripe, tiles) //
+                        .task("count", Kernels::count, context, text, range, stations.heads, stations.ids, stations.names, totals, seen, histogram, misses, stations.weights, stripe, tiles) //
                         .task("summarise", Kernels::summarise, context, totals, seen, histogram, lines) //
                         .transferToHost(DataTransferMode.EVERY_EXECUTION, lines, misses).snapshot();
                 grids.addWorkerGrid(name + ".totals", grid(totals.getSize(), 256));
@@ -78,7 +78,7 @@ final class InMemory {
 
             try (TornadoExecutionPlan plan = new TornadoExecutionPlan(graphs)) {
                 long began = System.nanoTime();
-                plan.withGraph(0).withGridScheduler(grids).execute();
+                plan.withStrictFloatingPoint().withGraph(0).withGridScheduler(grids).execute();
                 System.err.printf("start and upload %.0f ms%n", (System.nanoTime() - began) / 1e6);
                 String before = null;
                 for (int s = 0; s < shapes.length; s++) {
@@ -107,6 +107,7 @@ final class InMemory {
                     before = line;
                 }
                 System.out.println(before);
+                System.err.printf("%d slots tried in vain for %d names%n", stations.probes, stations.size());
             }
         }
     }
