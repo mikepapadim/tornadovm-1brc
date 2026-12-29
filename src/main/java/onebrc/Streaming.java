@@ -32,13 +32,13 @@ final class Streaming {
 
     private static final int STRIPE = 32;
     private static final int GROUP = 1024;
-    private static final int TILES = Integer.getInteger("tiles", 32);
+    private static final int TILES = Integer.getInteger("tiles", 4);
     /** Bytes of the file per slot. */
-    private static final int CHUNK = Integer.getInteger("chunk", 128) << 20;
-    private static final int SLOTS = Integer.getInteger("slots", 4);
-    private static final int READERS = Integer.getInteger("readers", 16);
+    private static final int CHUNK = Integer.getInteger("chunk", 16) << 20;
+    private static final int SLOTS = Integer.getInteger("slots", 3);
+    private static final int READERS = Integer.getInteger("readers", 6);
     /** What one reader reads at a time. */
-    private static final int PIECE = Integer.getInteger("piece", 4096) << 10;
+    private static final int PIECE = Integer.getInteger("piece", 2048) << 10;
     /** A slot starts with the 8 bytes before its chunk, for the newline that may end there. */
     private static final int LEAD = 8;
     /** And goes on after it: the last row (at most 107 bytes) and the word loads past it. */
@@ -131,6 +131,7 @@ final class Streaming {
 
     private String count() throws Exception {
         Clock clock = new Clock();
+        TornadoExecutionPlan.initializeDeviceAsync();
         long chunks = (size + CHUNK - 1) / CHUNK;
         Slot[] slots = new Slot[(int) Math.min(SLOTS, chunks)];
         for (int i = 0; i < slots.length; i++) {
@@ -138,8 +139,10 @@ final class Streaming {
             slots[i].read(i);
         }
         clock.lap("slots");
-        sample();
-        clock.lap("sample");
+        Future<?> sampled = readers.submit((Callable<Void>) () -> {
+            sample();
+            return null;
+        });
 
         KernelContext context = new KernelContext();
         LongArray totals = new LongArray(2 * Kernels.SHARED_STATIONS);
@@ -186,8 +189,10 @@ final class Streaming {
         try (TornadoExecutionPlan plan = new TornadoExecutionPlan(graphs)) {
             plan.withGridScheduler(grids);
             plan.withGraph(0).execute();
-            plan.withGraph(table).execute();
             clock.lap("start");
+            sampled.get();
+            clock.lap("sample");
+            plan.withGraph(table).execute();
             int before = 0;
             long waited = 0;
             for (long chunk = 0; chunk < chunks; chunk++) {
