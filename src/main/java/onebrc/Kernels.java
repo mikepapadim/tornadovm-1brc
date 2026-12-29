@@ -23,6 +23,8 @@ final class Kernels {
     /** Slots of the name table. */
     static final int SLOT_BITS = 16;
     static final int SLOTS = 1 << SLOT_BITS;
+    /** Words per slot: the first 24 bytes of the name and its semicolon, and the station number + 1 (0: free). */
+    static final int ENTRY = 4;
     /** Stations a work-group totals in its shared memory, 16 bytes each. */
     static final int SHARED_STATIONS = 512;
 
@@ -32,8 +34,11 @@ final class Kernels {
     /** The 8 bytes at any position, from the two aligned words around it. */
     private static long word(ByteArray text, long at) {
         long aligned = at & -8L;
-        int shift = ((int) at & 7) << 3;
-        return (text.getLong(aligned) >>> shift) | ((text.getLong(aligned + 8) << 1) << (63 - shift));
+        return join(text.getLong(aligned), text.getLong(aligned + 8), ((int) at & 7) << 3);
+    }
+
+    private static long join(long low, long high, int shift) {
+        return (low >>> shift) | ((high << 1) << (63 - shift));
     }
 
     /** The high bit of each byte equal to the pattern's; only the lowest one set is reliable. */
@@ -51,15 +56,14 @@ final class Kernels {
      *
      * @param range     the byte where the first tile starts, the end of the text (it follows a newline), and
      *                  the byte that starts a row without a newline before it, or -1
-     * @param heads     two words per slot: the first 16 bytes of the name and its semicolon
-     * @param ids       station number + 1 per slot, 0 for a free slot
-     * @param names     NAME_WORDS words per station
+     * @param table     ENTRY words per slot; a lookup finds them all in one 32-byte sector of the cache
+     * @param names     NAME_WORDS words per station, for the names longer than that
      * @param totals    rows and sum of temperatures per shared station
      * @param seen      [shared station][temperature]: 1 for the lowest and highest of some group
      * @param histogram [station][temperature]: rows, for the stations that are not shared
      * @param misses    rows whose name is not in the table; the host reads that text again for them
      */
-    static void count(KernelContext context, ByteArray text, LongArray range, LongArray heads, IntArray ids, LongArray names, LongArray totals, IntArray seen, IntArray histogram, IntArray misses, int stripe,
+    static void count(KernelContext context, ByteArray text, LongArray range, LongArray table, LongArray names, LongArray totals, IntArray seen, IntArray histogram, IntArray misses, int stripe,
             int tiles) {
         int[] shared = context.allocateIntLocalArray(4 * SHARED_STATIONS);
         int lane = context.localIdx;
@@ -91,9 +95,15 @@ final class Kernels {
                 at += (Long.numberOfTrailingZeros(hit) >>> 3) + 1;
             }
             while (at < stop) {
-                long name = at;
-                long first = word(text, at);
+                // the name, 8 bytes at a time: each step loads one more aligned word
+                long text0 = at & -8L;
+                int shift = ((int) at & 7) << 3;
+                long low = text.getLong(text0);
+                long high = text.getLong(text0 + 8);
+                long first = join(low, high, shift);
                 long second = 0;
+                long third = 0;
+                long last = 0;
                 long hash = 0;
                 int words = 1;
                 long hit = find(first, SEMICOLONS);
@@ -101,7 +111,9 @@ final class Kernels {
                     first &= hit ^ (hit - 1);
                 } else {
                     at += 8;
-                    second = word(text, at);
+                    low = high;
+                    high = text.getLong(text0 + 16);
+                    second = join(low, high, shift);
                     hit = find(second, SEMICOLONS);
                     words = 2;
                     if (hit != 0) {
@@ -109,12 +121,17 @@ final class Kernels {
                     } else {
                         while (hit == 0) {
                             at += 8;
-                            long next = word(text, at);
-                            hit = find(next, SEMICOLONS);
+                            low = high;
+                            high = text.getLong(text0 + 8L * words + 8);
+                            last = join(low, high, shift);
+                            hit = find(last, SEMICOLONS);
                             if (hit != 0) {
-                                next &= hit ^ (hit - 1);
+                                last &= hit ^ (hit - 1);
                             }
-                            hash = (hash ^ next) * MIX;
+                            if (words == 2) {
+                                third = last;
+                            }
+                            hash = (hash ^ last) * MIX;
                             hash ^= hash >>> 32;
                             words++;
                         }
@@ -135,24 +152,26 @@ final class Kernels {
                 hash = (hash ^ (hash >>> 32)) * MIX;
                 int slot = (int) (hash >>> (64 - SLOT_BITS));
                 int station = -1;
-                int id = ids.get(slot);
+                int id = (int) table.get(ENTRY * slot + 3);
                 while (id != 0 && station < 0) {
-                    if (heads.get(2 * slot) == first && heads.get(2 * slot + 1) == second) {
+                    if (table.get(ENTRY * slot) == first && table.get(ENTRY * slot + 1) == second && table.get(ENTRY * slot + 2) == third) {
                         boolean same = true;
-                        for (int i = 2; i < words && same; i++) {
-                            long next = word(text, name + 8L * i);
-                            if (i == words - 1) {
-                                long last = find(next, SEMICOLONS);
-                                next &= last ^ (last - 1);
+                        if (words > 3) { // the rest of a long name, its last word first
+                            int name = (id - 1) * NAME_WORDS;
+                            same = names.get(name + words - 1) == last;
+                            long below = text.getLong(text0 + 24);
+                            for (int i = 3; i < words - 1 && same; i++) {
+                                long above = text.getLong(text0 + 8L * i + 8);
+                                same = names.get(name + i) == join(below, above, shift);
+                                below = above;
                             }
-                            same = names.get((id - 1) * NAME_WORDS + i) == next;
                         }
                         if (same) {
                             station = id - 1;
                         }
                     }
                     slot = (slot + 1) & (SLOTS - 1);
-                    id = station < 0 ? ids.get(slot) : 0;
+                    id = station < 0 ? (int) table.get(ENTRY * slot + 3) : 0;
                 }
                 if (station < 0) {
                     unknown++;
@@ -194,9 +213,9 @@ final class Kernels {
     }
 
     /** Uses the name table, so that the graph that uploads it also owns it. */
-    static void touchTable(KernelContext context, LongArray heads, IntArray ids, LongArray names) {
+    static void touchTable(KernelContext context, LongArray table, LongArray names) {
         int i = context.globalIdx;
-        ids.set(i, ids.get(i) + (int) (heads.get(i) - heads.get(i)) + (int) (names.get(i) - names.get(i)));
+        table.set(i, table.get(i) + (names.get(i) - names.get(i)));
     }
 
     static void clearTotals(KernelContext context, LongArray totals) {

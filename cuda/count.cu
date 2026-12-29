@@ -49,17 +49,20 @@ __global__ void count(const char *text, long long begin, long long end, const u6
         }
         while (at < stop) {
             long long name = at;
-            u64 first = word(text, at), second = 0, hash = 0;
+            const u64 *p = (const u64 *)(text + (at & -8LL)); int sh = ((int)at & 7) << 3;
+            u64 lo = p[0], hi = p[1];
+            u64 first = (lo >> sh) | ((hi << 1) << (63 - sh)), second = 0, third = 0, hash = 0, tail = 0;
             int words = 1;
             u64 hit = find(first, SEMI);
             if (hit) first &= hit ^ (hit - 1);
             else {
-                at += 8; second = word(text, at); hit = find(second, SEMI); words = 2;
+                at += 8; lo = hi; hi = p[2]; second = (lo >> sh) | ((hi << 1) << (63 - sh)); hit = find(second, SEMI); words = 2;
                 if (hit) second &= hit ^ (hit - 1);
                 else while (!hit) {
-                    at += 8; u64 n = word(text, at); hit = find(n, SEMI);
-                    if (hit) n &= hit ^ (hit - 1);
-                    hash = (hash ^ n) * MIX; hash ^= hash >> 32; words++;
+                    at += 8; lo = hi; hi = p[words + 1]; tail = (lo >> sh) | ((hi << 1) << (63 - sh)); hit = find(tail, SEMI);
+                    if (hit) tail &= hit ^ (hit - 1);
+                    if (words == 2) third = tail;
+                    hash = (hash ^ tail) * MIX; hash ^= hash >> 32; words++;
                 }
             }
             at += (ctz(hit) >> 3) + 1;
@@ -72,19 +75,20 @@ __global__ void count(const char *text, long long begin, long long end, const u6
             at += (point >> 3) + 3;
             hash = ((hash ^ second) * MIX) ^ first;
             hash = (hash ^ (hash >> 32)) * MIX;
-            int slot = (int)(hash >> (64 - BITS)), station = -1, id = ids[slot];
+            int slot = (int)(hash >> (64 - BITS)), station = -1, id = (int)heads[4 * slot + 3];
             while (id && station < 0) {
-                if (heads[2 * slot] == first && heads[2 * slot + 1] == second) {
+                if (heads[4 * slot] == first && heads[4 * slot + 1] == second && heads[4 * slot + 2] == third) {
                     bool same = true;
-                    for (int i = 2; i < words && same; i++) {
-                        u64 n = word(text, name + 8LL * i);
-                        if (i == words - 1) { u64 l = find(n, SEMI); n &= l ^ (l - 1); }
-                        same = names[(id - 1) * WORDS + i] == n;
+                    if (words > 3) {
+                        const u64 *known = names + (id - 1) * WORDS;
+                        same = known[words - 1] == tail;
+                        u64 below = p[3];
+                        for (int i = 3; i < words - 1 && same; i++) { u64 above = p[i + 1]; same = known[i] == ((below >> sh) | ((above << 1) << (63 - sh))); below = above; }
                     }
                     if (same) station = id - 1;
                 }
                 slot = (slot + 1) & ((1 << BITS) - 1);
-                id = station < 0 ? ids[slot] : 0;
+                id = station < 0 ? (int)heads[4 * slot + 3] : 0;
             }
             if (station < 0) unknown++;
             else if (SHARED && station < LOCAL_STATIONS) {
@@ -112,7 +116,7 @@ int main(int argc, char **argv) {
     int fd = open(argv[1], O_RDONLY); struct stat st; fstat(fd, &st); size_t size = st.st_size;
     const char *m = (const char *)mmap(0, size, PROT_READ, MAP_SHARED, fd, 0);
     int rounds = atoi(argv[2]);
-    std::unordered_map<std::string, int> known; std::vector<u64> heads(2 << BITS), names(MOST * WORDS); std::vector<int> ids(1 << BITS);
+    std::unordered_map<std::string, int> known; std::vector<u64> heads(4 << BITS), names(MOST * WORDS); std::vector<int> ids(1 << BITS);
     for (int p = 0; p < 64; p++) {
         size_t a = size / 64 * p, stop = std::min(size, a + (256 << 10)); if (a) { while (m[a - 1] != '\n') a++; }
         while (a < stop) {
@@ -124,7 +128,7 @@ int main(int argc, char **argv) {
             for (int i = 2; i < used; i++) { h = (h ^ w[i]) * MIX; h ^= h >> 32; }
             h = ((h ^ w[1]) * MIX) ^ w[0]; h = (h ^ (h >> 32)) * MIX; int s = h >> (64 - BITS);
             while (ids[s]) s = (s + 1) & ((1 << BITS) - 1);
-            heads[2 * s] = w[0]; heads[2 * s + 1] = w[1]; ids[s] = id + 1;
+            heads[4 * s] = w[0]; heads[4 * s + 1] = w[1]; heads[4 * s + 2] = w[2]; heads[4 * s + 3] = id + 1; ids[s] = id + 1;
         }
     }
     size_t end = size - 256; while (m[end - 1] != '\n') end++;

@@ -7,7 +7,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 
 /** The station names seen so far, and the hash table the GPU looks them up in. */
@@ -29,8 +28,7 @@ final class Stations {
         }
     }
 
-    final LongArray heads = new LongArray(2 * SLOTS);
-    final IntArray ids = new IntArray(SLOTS);
+    final LongArray table = new LongArray(Kernels.ENTRY * SLOTS);
     final LongArray names = new LongArray(MOST * Kernels.NAME_WORDS);
     private final Map<Name, Integer> numbers = new HashMap<>();
     private final List<String> texts = new ArrayList<>();
@@ -70,12 +68,13 @@ final class Stations {
             names.set(station * Kernels.NAME_WORDS + i, words[i]);
         }
         int slot = slot(words, (name.length >>> 3) + 1);
-        while (ids.get(slot) != 0) {
+        while (table.get(Kernels.ENTRY * slot + 3) != 0) {
             slot = (slot + 1) & (SLOTS - 1);
         }
-        heads.set(2 * slot, words[0]);
-        heads.set(2 * slot + 1, words[1]);
-        ids.set(slot, station + 1);
+        for (int i = 0; i < 3; i++) {
+            table.set(Kernels.ENTRY * slot + i, words[i]);
+        }
+        table.set(Kernels.ENTRY * slot + 3, station + 1);
         return station;
     }
 

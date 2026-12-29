@@ -166,17 +166,17 @@ final class Streaming {
         // the name table goes to the GPU at the start, and again when a chunk had new names
         int table = slots.length + 2;
         graphs[table] = new TaskGraph("table") //
-                .transferToDevice(DataTransferMode.EVERY_EXECUTION, stations.heads, stations.ids, stations.names) //
-                .task("touch", Kernels::touchTable, context, stations.heads, stations.ids, stations.names) //
-                .persistOnDevice(stations.heads, stations.ids, stations.names).snapshot();
+                .transferToDevice(DataTransferMode.EVERY_EXECUTION, stations.table, stations.names) //
+                .task("touch", Kernels::touchTable, context, stations.table, stations.names) //
+                .persistOnDevice(stations.table, stations.names).snapshot();
         grids.addWorkerGrid("table.touch", InMemory.grid(1, 1));
         int groups = (CHUNK + STRIPE * GROUP * TILES - 1) / (STRIPE * GROUP * TILES);
         for (int i = 0; i < slots.length; i++) {
             graphs[i + 1] = new TaskGraph("slot" + i) //
                     .consumeFromDevice("start", totals, seen, histogram, misses) //
-                    .consumeFromDevice("table", stations.heads, stations.ids, stations.names) //
+                    .consumeFromDevice("table", stations.table, stations.names) //
                     .transferToDevice(DataTransferMode.EVERY_EXECUTION, slots[i].text, slots[i].range) //
-                    .task("count", Kernels::count, context, slots[i].text, slots[i].range, stations.heads, stations.ids, stations.names, totals, seen, histogram, misses, STRIPE, TILES) //
+                    .task("count", Kernels::count, context, slots[i].text, slots[i].range, stations.table, stations.names, totals, seen, histogram, misses, STRIPE, TILES) //
                     .transferToHost(DataTransferMode.EVERY_EXECUTION, misses).snapshot();
             grids.addWorkerGrid("slot" + i + ".count", InMemory.grid(groups * GROUP, GROUP));
         }
