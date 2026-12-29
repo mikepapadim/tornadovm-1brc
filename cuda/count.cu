@@ -1,5 +1,5 @@
 // The same kernel as Kernels.count, written by hand, to compare with the code TornadoVM generates.
-//   nvcc -O3 -o count count.cu && ./count <file> <rounds> <stripe>x<group>x<tiles>[s] ...   (s: totals in shared memory)
+//   nvcc -O3 -arch=sm_89 -o count count.cu && ./count <file> <rounds> <stripe>x<group>x<tiles>[s] ...   (s: totals in shared memory)
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -41,8 +41,7 @@ __global__ void count(const char *text, long long begin, long long end, const u6
     // a group reads its tiles one after another; its threads take neighbouring stripes of a tile
     for (int tile = 0; tile < tiles; tile++) {
         long long at = begin + (((long long)blockIdx.x * tiles + tile) * blockDim.x + threadIdx.x) * stripe, stop = min(at + stripe, end);
-        if (at >= end) break;
-        if (at > begin) {
+        if (at > begin && at < end) {
             at--;
             u64 h;
             while (!(h = find(word(text, at), NEWL))) at += 8;
@@ -95,6 +94,7 @@ __global__ void count(const char *text, long long begin, long long end, const u6
                 if (t > s[3]) atomicMax(s + 3, t);
             } else atomicAdd(hist + (station << 11) + 1024 + t, 1);
         }
+        __syncwarp(); // without it the lanes drift apart and the kernel takes twice as long
     }
     if (unknown) atomicAdd(misses, unknown);
     if (SHARED) {
