@@ -35,18 +35,17 @@ final class InMemory {
             ByteArray text = ByteArray.wrap(mapped);
             LongArray range = LongArray.fromElements(0, end, 0);
             LongArray lines = new LongArray(4 * Stations.MOST);
-            IntArray histogram = new IntArray(Stations.MOST * Kernels.TEMPERATURES);
             IntArray misses = new IntArray(1);
-            LongArray totals = new LongArray(2 * Kernels.SHARED_STATIONS);
-            IntArray seen = new IntArray(Kernels.SHARED_STATIONS * Kernels.TEMPERATURES);
+            LongArray totals = new LongArray(2 * Stations.MOST);
+            IntArray seen = new IntArray(Stations.MOST * Kernels.TEMPERATURES);
             KernelContext context = new KernelContext();
             GridScheduler grids = new GridScheduler();
 
             // graph 0 uploads the text once; then one graph per shape reads it where it is
             TaskGraph load = new TaskGraph("load") //
-                    .transferToDevice(DataTransferMode.FIRST_EXECUTION, text, histogram) //
-                    .task("touch", Kernels::touch, context, text, histogram) //
-                    .persistOnDevice(text, histogram);
+                    .transferToDevice(DataTransferMode.FIRST_EXECUTION, text, seen) //
+                    .task("touch", Kernels::touch, context, text, seen) //
+                    .persistOnDevice(text, seen);
             grids.addWorkerGrid("load.touch", grid(1, 1));
             ImmutableTaskGraph[] graphs = new ImmutableTaskGraph[1 + shapes.length];
             graphs[0] = load.snapshot();
@@ -59,19 +58,19 @@ final class InMemory {
                 int groups = Math.toIntExact(Math.max(1, (end + bytes - 1) / bytes));
                 String name = "brc" + i;
                 graphs[i + 1] = new TaskGraph(name) //
-                        .consumeFromDevice("load", text, histogram) //
+                        .consumeFromDevice("load", text, seen) //
                         .transferToDevice(DataTransferMode.FIRST_EXECUTION, range, stations.table, stations.names) //
                         .transferToDevice(DataTransferMode.EVERY_EXECUTION, misses) //
-                        .transferToDevice(DataTransferMode.FIRST_EXECUTION, totals, seen) //
+                        .transferToDevice(DataTransferMode.FIRST_EXECUTION, totals) //
                         .task("totals", Kernels::clearTotals, context, totals) //
                         .task("seen", Kernels::clear, context, seen) //
-                        .task("histogram", Kernels::clear, context, histogram) //
-                        .task("count", Kernels::count, context, text, range, stations.table, stations.names, totals, seen, histogram, misses, stripe, tiles) //
-                        .task("summarise", Kernels::summarise, context, totals, seen, histogram, lines) //
+                        .task("bounds", Kernels::clearBounds, context, stations.table) //
+                        .task("count", Kernels::count, context, text, range, stations.table, stations.names, totals, seen, misses, stripe, tiles, Stations.CELLS) //
+                        .task("summarise", Kernels::summarise, context, totals, seen, lines, Stations.CELLS) //
                         .transferToHost(DataTransferMode.EVERY_EXECUTION, lines, misses).snapshot();
                 grids.addWorkerGrid(name + ".totals", grid(totals.getSize(), 256));
                 grids.addWorkerGrid(name + ".seen", grid(seen.getSize(), 256));
-                grids.addWorkerGrid(name + ".histogram", grid(histogram.getSize(), 256));
+                grids.addWorkerGrid(name + ".bounds", grid(Kernels.SLOTS, 256));
                 grids.addWorkerGrid(name + ".count", grid(groups * group, group));
                 grids.addWorkerGrid(name + ".summarise", grid(Stations.MOST, 16));
             }

@@ -14,6 +14,8 @@ final class Stations {
 
     static final int MOST = 10_000;
     private static final int SLOTS = Kernels.SLOTS;
+    /** The layout of the global totals, see {@link Kernels#count}: 0 with TornadoVM's backend for AMD GPUs, or -Dcells=0. */
+    static final int CELLS = Integer.getInteger("cells", Stations.class.getResource("/uk/ac/manchester/tornado/drivers/hip/HIPDriver.class") == null ? 1 : 0);
 
     /** A name's bytes as a map key. */
     private record Name(byte[] bytes) {

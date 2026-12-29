@@ -145,9 +145,8 @@ final class Streaming {
         });
 
         KernelContext context = new KernelContext();
-        LongArray totals = new LongArray(2 * Kernels.SHARED_STATIONS);
-        IntArray seen = new IntArray(Kernels.SHARED_STATIONS * Kernels.TEMPERATURES);
-        IntArray histogram = new IntArray(Stations.MOST * Kernels.TEMPERATURES);
+        LongArray totals = new LongArray(2 * Stations.MOST);
+        IntArray seen = new IntArray(Stations.MOST * Kernels.TEMPERATURES);
         IntArray misses = new IntArray(1);
         LongArray lines = new LongArray(4 * Stations.MOST);
 
@@ -156,12 +155,10 @@ final class Streaming {
         graphs[0] = new TaskGraph("start") //
                 .task("totals", Kernels::clearTotals, context, totals) //
                 .task("seen", Kernels::clear, context, seen) //
-                .task("histogram", Kernels::clear, context, histogram) //
                 .task("misses", Kernels::clear, context, misses) //
-                .persistOnDevice(totals, seen, histogram, misses).snapshot();
+                .persistOnDevice(totals, seen, misses).snapshot();
         grids.addWorkerGrid("start.totals", InMemory.grid(totals.getSize(), 256));
         grids.addWorkerGrid("start.seen", InMemory.grid(seen.getSize(), 256));
-        grids.addWorkerGrid("start.histogram", InMemory.grid(histogram.getSize(), 256));
         grids.addWorkerGrid("start.misses", InMemory.grid(1, 1));
         // the name table goes to the GPU at the start, and again when a chunk had new names
         int table = slots.length + 2;
@@ -173,16 +170,16 @@ final class Streaming {
         int groups = (CHUNK + STRIPE * GROUP * TILES - 1) / (STRIPE * GROUP * TILES);
         for (int i = 0; i < slots.length; i++) {
             graphs[i + 1] = new TaskGraph("slot" + i) //
-                    .consumeFromDevice("start", totals, seen, histogram, misses) //
+                    .consumeFromDevice("start", totals, seen, misses) //
                     .consumeFromDevice("table", stations.table, stations.names) //
                     .transferToDevice(DataTransferMode.EVERY_EXECUTION, slots[i].text, slots[i].range) //
-                    .task("count", Kernels::count, context, slots[i].text, slots[i].range, stations.table, stations.names, totals, seen, histogram, misses, STRIPE, TILES) //
+                    .task("count", Kernels::count, context, slots[i].text, slots[i].range, stations.table, stations.names, totals, seen, misses, STRIPE, TILES, Stations.CELLS) //
                     .transferToHost(DataTransferMode.EVERY_EXECUTION, misses).snapshot();
             grids.addWorkerGrid("slot" + i + ".count", InMemory.grid(groups * GROUP, GROUP));
         }
         graphs[slots.length + 1] = new TaskGraph("finish") //
-                .consumeFromDevice("start", totals, seen, histogram) //
-                .task("summarise", Kernels::summarise, context, totals, seen, histogram, lines) //
+                .consumeFromDevice("start", totals, seen) //
+                .task("summarise", Kernels::summarise, context, totals, seen, lines, Stations.CELLS) //
                 .transferToHost(DataTransferMode.EVERY_EXECUTION, lines).snapshot();
         grids.addWorkerGrid("finish.summarise", InMemory.grid(Stations.MOST, 16));
 

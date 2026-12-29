@@ -5,7 +5,7 @@ import uk.ac.manchester.tornado.api.types.arrays.ByteArray;
 import uk.ac.manchester.tornado.api.types.arrays.IntArray;
 import uk.ac.manchester.tornado.api.types.arrays.LongArray;
 
-/** The GPU side: one kernel reads the text, one turns the histogram into a line per station. */
+/** The GPU side: one kernel reads the text, one turns the totals into a line per station. */
 final class Kernels {
 
     static final long MIX = 0x9E3779B97F4A7C15L;
@@ -23,7 +23,10 @@ final class Kernels {
     /** Slots of the name table. */
     static final int SLOT_BITS = 16;
     static final int SLOTS = 1 << SLOT_BITS;
-    /** Words per slot: the first 24 bytes of the name and its semicolon, and the station number + 1 (0: free). */
+    /**
+     * Words per slot: the first 24 bytes of the name and its semicolon, and the station number + 1 (0: free).
+     * The upper half of that last word is the GPU's: the station's lowest and highest temperature so far.
+     */
     static final int ENTRY = 4;
     /** Stations a work-group totals in its shared memory, 16 bytes each. */
     static final int SHARED_STATIONS = 512;
@@ -51,20 +54,28 @@ final class Kernels {
      * Reads every row. A work-group walks through its tiles of the text; in a tile, each thread takes the
      * rows that start in its stripe, so that neighbouring threads load neighbouring bytes. Groups
      * have no barrier between tiles. The first {@link #SHARED_STATIONS} stations are totalled in the group's shared memory
-     * and added to the global totals once, at the end; the others are counted in a global
-     * {@code [station][temperature]} histogram.
+     * and added to the global totals once, at the end; the rows of the others go straight to global memory, in the layout
+     * that suits the GPU. {@code cells} is a constant when the kernel is compiled, so only one of them is in it:
+     * <ul>
+     * <li>1: {@code seen} is a histogram, one atomic per row. Best on NVIDIA.</li>
+     * <li>0: rows and sum per station, two atomics per row but 160 KB instead of 80 MB. Three times as fast on AMD.</li>
+     * </ul>
+     *
+     * <p>
+     * Lowest and highest are marks in {@code seen}, so that they need no atomic. In the second layout, a row is only marked if it is outside the bounds in the station's slot, which the lookup has
+     * just loaded anyway. The bounds are written without an atomic too: a thread may see older ones, or
+     * replace wider ones, but each was marked before, so the lowest and highest of all rows always are.
      *
      * @param range     the byte where the first tile starts, the end of the text (it follows a newline), and
      *                  the byte that starts a row without a newline before it, or -1
      * @param table     ENTRY words per slot; a lookup finds them all in one 32-byte sector of the cache
      * @param names     NAME_WORDS words per station, for the names longer than that
-     * @param totals    rows and sum of temperatures per shared station
-     * @param seen      [shared station][temperature]: 1 for the lowest and highest of some group
-     * @param histogram [station][temperature]: rows, for the stations that are not shared
+     * @param totals    rows and sum of temperatures per station
+     * @param seen      [station][temperature]: not 0 for a few temperatures, the lowest and highest among them;
+     *                  or rows, for the stations that are not shared, if cells is 1
      * @param misses    rows whose name is not in the table; the host reads that text again for them
      */
-    static void count(KernelContext context, ByteArray text, LongArray range, LongArray table, LongArray names, LongArray totals, IntArray seen, IntArray histogram, IntArray misses, int stripe,
-            int tiles) {
+    static void count(KernelContext context, ByteArray text, LongArray range, LongArray table, LongArray names, LongArray totals, IntArray seen, IntArray misses, int stripe, int tiles, int cells) {
         int[] shared = context.allocateIntLocalArray(4 * SHARED_STATIONS);
         int lane = context.localIdx;
         int lanes = context.localGroupSizeX;
@@ -152,7 +163,9 @@ final class Kernels {
                 hash = (hash ^ (hash >>> 32)) * MIX;
                 int slot = (int) (hash >>> (64 - SLOT_BITS));
                 int station = -1;
-                int id = (int) table.get(ENTRY * slot + 3);
+                int info = ENTRY * slot + 3;
+                long entry = table.get(info);
+                int id = (int) entry;
                 while (id != 0 && station < 0) {
                     if (table.get(ENTRY * slot) == first && table.get(ENTRY * slot + 1) == second && table.get(ENTRY * slot + 2) == third) {
                         boolean same = true;
@@ -170,8 +183,12 @@ final class Kernels {
                             station = id - 1;
                         }
                     }
-                    slot = (slot + 1) & (SLOTS - 1);
-                    id = station < 0 ? (int) table.get(ENTRY * slot + 3) : 0;
+                    if (station < 0) {
+                        slot = (slot + 1) & (SLOTS - 1);
+                        info = ENTRY * slot + 3;
+                        entry = table.get(info);
+                        id = (int) entry;
+                    }
                 }
                 if (station < 0) {
                     unknown++;
@@ -185,8 +202,17 @@ final class Kernels {
                     if (temperature > shared[line + 3]) {
                         context.atomicMax(shared, line + 3, temperature);
                     }
+                } else if (cells != 0) {
+                    context.atomicAdd(seen, (station << TEMPERATURES_LOG) + ZERO + temperature, 1);
                 } else {
-                    context.atomicAdd(histogram, (station << TEMPERATURES_LOG) + ZERO + temperature, 1);
+                    context.atomicAdd(totals, 2 * station, 1);
+                    context.atomicAdd(totals, 2 * station + 1, temperature);
+                    long below = (entry >>> 32) & 0xFFFF; // ZERO - lowest, and 0 before the first row
+                    long above = entry >>> 48; // ZERO + highest
+                    if (ZERO - temperature > below || ZERO + temperature > above) {
+                        seen.set((station << TEMPERATURES_LOG) + ZERO + temperature, 1);
+                        table.set(info, (entry & 0xFFFFFFFFL) | (Math.max(below, ZERO - temperature) << 32) | (Math.max(above, ZERO + temperature) << 48));
+                    }
                 }
             }
             tile += (long) lanes * stripe;
@@ -208,8 +234,8 @@ final class Kernels {
     }
 
     /** Uses the text, so that the graph that uploads it also owns it. */
-    static void touch(KernelContext context, ByteArray text, IntArray histogram) {
-        histogram.set(context.globalIdx, text.get(context.globalIdx));
+    static void touch(KernelContext context, ByteArray text, IntArray seen) {
+        seen.set(context.globalIdx, text.get(context.globalIdx));
     }
 
     /** Uses the name table, so that the graph that uploads it also owns it. */
@@ -219,37 +245,47 @@ final class Kernels {
     }
 
     static void clearTotals(KernelContext context, LongArray totals) {
-        totals.set(context.globalIdx, 0);
+        if (context.globalIdx < totals.getSize()) { // whole groups can be more threads than elements
+            totals.set(context.globalIdx, 0);
+        }
     }
 
-    static void clear(KernelContext context, IntArray histogram) {
-        histogram.set(context.globalIdx, 0);
+    static void clear(KernelContext context, IntArray array) {
+        if (context.globalIdx < array.getSize()) { // whole groups can be more threads than elements
+            array.set(context.globalIdx, 0);
+        }
+    }
+
+    /** Forgets the bounds in the name table. */
+    static void clearBounds(KernelContext context, LongArray table) {
+        int info = ENTRY * context.globalIdx + 3;
+        table.set(info, table.get(info) & 0xFFFFFFFFL);
     }
 
     /** One thread per station: rows, sum, lowest and highest. */
-    static void summarise(KernelContext context, LongArray totals, IntArray seen, IntArray histogram, LongArray lines) {
+    static void summarise(KernelContext context, LongArray totals, IntArray seen, LongArray lines, int cells) {
         int station = context.globalIdx;
         if (station >= lines.getSize() / 4) {
             return;
         }
-        int row = station << TEMPERATURES_LOG;
-        long count = 0;
-        long sum = 0;
+        long count = totals.get(2 * station);
+        long sum = totals.get(2 * station + 1);
+        boolean add = cells != 0 && station >= SHARED_STATIONS;
         int low = 9999;
         int high = -9999;
-        boolean shared = station < SHARED_STATIONS;
         for (int i = 0; i < TEMPERATURES; i++) {
-            int n = shared ? seen.get(row + i) : histogram.get(row + i);
-            if (n > 0) {
-                int temperature = i - ZERO;
-                count += n;
-                sum += (long) n * temperature;
-                low = Math.min(low, temperature);
-                high = temperature;
+            int rows = seen.get((station << TEMPERATURES_LOG) + i);
+            if (rows != 0) {
+                low = Math.min(low, i - ZERO);
+                high = i - ZERO;
+                if (add) {
+                    count += rows;
+                    sum += (long) rows * high;
+                }
             }
         }
-        lines.set(4 * station, shared ? totals.get(2 * station) : count);
-        lines.set(4 * station + 1, shared ? totals.get(2 * station + 1) : sum);
+        lines.set(4 * station, count);
+        lines.set(4 * station + 1, sum);
         lines.set(4 * station + 2, low);
         lines.set(4 * station + 3, high);
     }
