@@ -4,7 +4,7 @@ The [One Billion Row Challenge](https://github.com/gunnarmorling/1brc) with [Tor
 
 ![A run on one billion rows](docs/run.gif)
 
-*Recorded with TornadoVM 8.3.1; pauses longer than 1.5 s are cut.*
+*Recorded with TornadoVM 8.3.1, before the faster streaming below (1.41 s then, 1.35 s now); pauses longer than 1.5 s are cut.*
 
 ## Results
 
@@ -24,13 +24,13 @@ The [One Billion Row Challenge](https://github.com/gunnarmorling/1brc) with [Tor
 
 | | 413 stations | 10,000 stations |
 |---|---:|---:|
-| **RTX 4090 machine:** TornadoVM | 1.44 s | 1.77 s |
-| thomaswue, 32 threads | 0.30 s | 0.87 s |
+| **RTX 4090 machine:** TornadoVM | 1.35 s | 1.60 s |
+| thomaswue, 32 threads | 0.30 s | 0.88 s |
 | thomaswue, 8 cores (one thread each) | 0.58 s | 1.58 s |
-| **R9700 machine:** TornadoVM | 1.19 s | 1.38 s |
-| the same, host on 8 cores | 1.16 s | 1.34 s |
+| **R9700 machine:** TornadoVM | 1.10 s | 1.32 s |
+| the same, host on 8 cores | 1.16 s | 1.36 s |
 | thomaswue, 64 threads | 0.24 s | 0.58 s |
-| thomaswue, 8 cores (one thread each) | 0.67 s | 1.91 s |
+| thomaswue, 8 cores (one thread each) | 0.66 s | 1.92 s |
 
 So with the file in host memory the CPU entry is faster, except at 10,000 stations on 8 cores of the AMD machine: bringing 13.8 GB over the bus of the RTX 4090 machine takes 0.70 s on its own (19.8 GB/s measured). Once the text is in GPU memory, counting it takes 16 to 140 ms.
 
@@ -38,7 +38,7 @@ So with the file in host memory the CPU entry is faster, except at 10,000 statio
 
 ```mermaid
 flowchart LR
-    file[(measurements.txt)] -- "6 threads read 16 MB chunks" --> ring["ring of 3 pinned slots"]
+    file[(measurements.txt)] -- "2 to 8 threads read 32 MB chunks" --> ring["ring of 3 pinned slots"]
     file -- "sample, 32 places" --> table["name table"]
     ring -- "upload" --> kernel["count kernel on the GPU"]
     table -- "upload" --> kernel
@@ -88,7 +88,13 @@ For each row:
 
 ### Streaming (`Streaming`)
 
-On the RTX 4090 the kernel needs 2% of the time the bus needs, so this part decides the total. The times here are for that machine. A new JVM starts from an AOT cache, brings up the GPU on another thread, and samples the names meanwhile (0.2 s). Then the loop runs for 1.07 s. The same loop in C++ without a kernel (`cuda/stream.cu`) takes 0.98 s, and 0.70 s when it does not read the file, so what is left above the bus time is mostly memory traffic. Pinning the mapped file to upload straight from it is slower (1.9 s in C++): the driver does not pin and copy at the same time.
+On the RTX 4090 the kernel needs 2% of the time the bus needs, so this part decides the total. The times here are for that machine. A new JVM starts from an AOT cache, brings up the GPU on another thread, and samples the names meanwhile (0.2 s). Then the loop runs for 1.0 s, against 0.70 s for the bus alone. The bus is not what is slow: while the readers copy the file, the GPU's own reads of the same memory drop from 19.8 to about 15 GB/s. So the readers are written to leave the memory alone:
+
+- **Copies that write past the caches.** A plain copy reads each destination line from memory before it overwrites it. A reader therefore reads the file into a 256 KB buffer that stays in its cache, and copies that to the slot with the C library's `memcpy`, called from Java. `run.sh` tells the library to use streaming stores for it: 45 GB/s per core instead of 18.
+- **As few readers as possible.** Two or three are enough on this machine, and more only slow the GPU down. The other machine needs seven or eight. So a run starts with two, and adds one for every 4 ms that the GPU has waited for the file.
+- **Fewer, larger chunks.** Every chunk costs about 0.2 ms in which the bus is idle.
+
+What did not help: a ring small enough for the L3 cache; uploading the next chunk while a kernel runs (the bus is then busier, and slower by as much); and pinning the mapped file to upload straight from it. That one reaches 0.75 s for the loop from a RAM disk, if the pinning happens in a second CUDA context (in the same one, copies wait for it). But unpinning 13.8 GB when the process ends costs more than it saved.
 
 A name that the sample missed costs time, not correctness: the kernel counts such rows, and the host reads that chunk again for them. `src/test/scripts/late-stations.py` makes a file with a few such names and its exact answer.
 
