@@ -238,10 +238,14 @@ final class Kernels {
         seen.set(context.globalIdx, text.get(context.globalIdx));
     }
 
-    /** Uses the name table, so that the graph that uploads it also owns it. */
-    static void touchTable(KernelContext context, LongArray table, LongArray names) {
+    /** Changes nothing: a graph owns the arrays that its tasks use, and this one uploads what the others share. */
+    static void own(KernelContext context, LongArray totals, IntArray seen, IntArray misses, LongArray table, LongArray names) {
         int i = context.globalIdx;
-        table.set(i, table.get(i) + (names.get(i) - names.get(i)));
+        totals.set(i, totals.get(i));
+        seen.set(i, seen.get(i));
+        misses.set(i, misses.get(i));
+        table.set(i, table.get(i));
+        names.set(i, names.get(i));
     }
 
     static void clearTotals(KernelContext context, LongArray totals) {

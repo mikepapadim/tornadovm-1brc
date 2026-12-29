@@ -8,9 +8,10 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import uk.ac.manchester.tornado.api.GridScheduler;
@@ -34,11 +35,18 @@ final class Streaming {
     private static final int GROUP = 1024;
     private static final int TILES = Integer.getInteger("tiles", 4);
     /** Bytes of the file per slot. */
-    private static final int CHUNK = Integer.getInteger("chunk", 16) << 20;
+    private static final int CHUNK = Integer.getInteger("chunk", 32) << 20;
     private static final int SLOTS = Integer.getInteger("slots", 3);
-    private static final int READERS = Integer.getInteger("readers", 6);
+    /** Readers to start with. More of them than needed only slow down the GPU's own reads of the same memory. */
+    private static final int READERS = Integer.getInteger("readers", 2);
+    /** One more for every {@link #WAIT} that the GPU has waited for the file, up to this many. */
+    private static final int MOST_READERS = Integer.getInteger("mostReaders", 8);
+    private static final long WAIT = 4_000_000; // ns
     /** What one reader reads at a time. */
     private static final int PIECE = Integer.getInteger("piece", 2048) << 10;
+    /** What passes through a reader's cache at a time; 0 reads straight into the slot. */
+    private static final int BOUNCE = Integer.getInteger("bounce", 256) << 10;
+    private static final ThreadLocal<ByteBuffer> BOUNCES = ThreadLocal.withInitial(() -> ByteBuffer.allocateDirect(BOUNCE));
     /** A slot starts with the 8 bytes before its chunk, for the newline that may end there. */
     private static final int LEAD = 8;
     /** And goes on after it: the last row (at most 107 bytes) and the word loads past it. */
@@ -47,7 +55,7 @@ final class Streaming {
     private final FileChannel channel;
     private final long size;
     private final Stations stations;
-    private final ExecutorService readers = Executors.newFixedThreadPool(READERS, Thread.ofPlatform().daemon().factory());
+    private final ThreadPoolExecutor readers = new ThreadPoolExecutor(READERS, Math.max(READERS, MOST_READERS), 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), Thread.ofPlatform().daemon().factory());
     private final Totals answer = new Totals();
 
     private Streaming(FileChannel channel) throws IOException {
@@ -78,13 +86,12 @@ final class Streaming {
             range.set(2, index == 0 ? LEAD : -1);
             long from = index == 0 ? 0 : start - LEAD;
             long to = Math.min(size, start + CHUNK + REST);
-            ByteBuffer buffer = text.getSegment().asByteBuffer();
+            MemorySegment slot = text.getSegment();
             for (long at = from; at < to; at += PIECE) {
-                int offset = (int) (at - start) + LEAD;
-                ByteBuffer piece = buffer.slice(offset, (int) Math.min(PIECE, to - at));
+                MemorySegment piece = slot.asSlice(at - start + LEAD, Math.min(PIECE, to - at));
                 long position = at;
                 reads.add(readers.submit((Callable<Void>) () -> {
-                    fill(piece, position);
+                    copy(piece, position);
                     return null;
                 }));
             }
@@ -118,6 +125,20 @@ final class Streaming {
         }
     }
 
+    /** Reads a part of the file into a slot, by way of a small buffer that stays in the reader's cache. */
+    private void copy(MemorySegment to, long position) throws IOException {
+        if (BOUNCE == 0) {
+            fill(to.asByteBuffer(), position);
+            return;
+        }
+        ByteBuffer bounce = BOUNCES.get();
+        for (long at = 0; at < to.byteSize(); at += BOUNCE) {
+            int bytes = (int) Math.min(BOUNCE, to.byteSize() - at);
+            fill(bounce.clear().limit(bytes), position + at);
+            Memcpy.copy(to.asSlice(at, bytes), MemorySegment.ofBuffer(bounce.clear()), bytes);
+        }
+    }
+
     private void fill(ByteBuffer buffer, long position) throws IOException {
         long at = position;
         while (buffer.hasRemaining()) {
@@ -132,6 +153,10 @@ final class Streaming {
     private String count() throws Exception {
         Clock clock = new Clock();
         TornadoExecutionPlan.initializeDeviceAsync();
+        Future<?> sampled = readers.submit((Callable<Void>) () -> {
+            sample();
+            return null;
+        });
         long chunks = (size + CHUNK - 1) / CHUNK;
         Slot[] slots = new Slot[(int) Math.min(SLOTS, chunks)];
         for (int i = 0; i < slots.length; i++) {
@@ -139,10 +164,6 @@ final class Streaming {
             slots[i].read(i);
         }
         clock.lap("slots");
-        Future<?> sampled = readers.submit((Callable<Void>) () -> {
-            sample();
-            return null;
-        });
 
         KernelContext context = new KernelContext();
         LongArray totals = new LongArray(2 * Stations.MOST);
@@ -151,27 +172,18 @@ final class Streaming {
         LongArray lines = new LongArray(4 * Stations.MOST);
 
         GridScheduler grids = new GridScheduler();
-        ImmutableTaskGraph[] graphs = new ImmutableTaskGraph[slots.length + 3];
+        ImmutableTaskGraph[] graphs = new ImmutableTaskGraph[slots.length + 2];
+        // the totals go to the GPU once, as zeros; the name table again whenever a chunk had new names
         graphs[0] = new TaskGraph("start") //
-                .task("totals", Kernels::clearTotals, context, totals) //
-                .task("seen", Kernels::clear, context, seen) //
-                .task("misses", Kernels::clear, context, misses) //
-                .persistOnDevice(totals, seen, misses).snapshot();
-        grids.addWorkerGrid("start.totals", InMemory.grid(totals.getSize(), 256));
-        grids.addWorkerGrid("start.seen", InMemory.grid(seen.getSize(), 256));
-        grids.addWorkerGrid("start.misses", InMemory.grid(1, 1));
-        // the name table goes to the GPU at the start, and again when a chunk had new names
-        int table = slots.length + 2;
-        graphs[table] = new TaskGraph("table") //
+                .transferToDevice(DataTransferMode.FIRST_EXECUTION, totals, seen, misses) //
                 .transferToDevice(DataTransferMode.EVERY_EXECUTION, stations.table, stations.names) //
-                .task("touch", Kernels::touchTable, context, stations.table, stations.names) //
-                .persistOnDevice(stations.table, stations.names).snapshot();
-        grids.addWorkerGrid("table.touch", InMemory.grid(1, 1));
+                .task("own", Kernels::own, context, totals, seen, misses, stations.table, stations.names) //
+                .persistOnDevice(totals, seen, misses, stations.table, stations.names).snapshot();
+        grids.addWorkerGrid("start.own", InMemory.grid(1, 1));
         int groups = (CHUNK + STRIPE * GROUP * TILES - 1) / (STRIPE * GROUP * TILES);
         for (int i = 0; i < slots.length; i++) {
             graphs[i + 1] = new TaskGraph("slot" + i) //
-                    .consumeFromDevice("start", totals, seen, misses) //
-                    .consumeFromDevice("table", stations.table, stations.names) //
+                    .consumeFromDevice("start", totals, seen, misses, stations.table, stations.names) //
                     .transferToDevice(DataTransferMode.EVERY_EXECUTION, slots[i].text, slots[i].range) //
                     .task("count", Kernels::count, context, slots[i].text, slots[i].range, stations.table, stations.names, totals, seen, misses, STRIPE, TILES, Stations.CELLS) //
                     .transferToHost(DataTransferMode.EVERY_EXECUTION, misses).snapshot();
@@ -183,13 +195,13 @@ final class Streaming {
                 .transferToHost(DataTransferMode.EVERY_EXECUTION, lines).snapshot();
         grids.addWorkerGrid("finish.summarise", InMemory.grid(Stations.MOST, 16));
 
+        clock.lap("graphs");
         try (TornadoExecutionPlan plan = new TornadoExecutionPlan(graphs)) {
             plan.withGridScheduler(grids);
-            plan.withGraph(0).execute();
-            clock.lap("start");
             sampled.get();
             clock.lap("sample");
-            plan.withGraph(table).execute();
+            plan.withGraph(0).execute();
+            clock.lap("start");
             int before = 0;
             long waited = 0;
             for (long chunk = 0; chunk < chunks; chunk++) {
@@ -197,11 +209,15 @@ final class Streaming {
                 long began = System.nanoTime();
                 slots[i].await();
                 waited += System.nanoTime() - began;
+                int wanted = (int) Math.min(readers.getMaximumPoolSize(), READERS + waited / WAIT);
+                if (wanted > readers.getCorePoolSize()) {
+                    readers.setCorePoolSize(wanted);
+                }
                 plan.withGraph(i + 1).execute();
                 if (misses.get(0) != before) {
                     before = misses.get(0);
                     slots[i].readMissed(chunk);
-                    plan.withGraph(table).execute();
+                    plan.withGraph(0).execute();
                 }
                 if (chunk == 0) {
                     clock.lap("first chunk");
@@ -217,7 +233,7 @@ final class Streaming {
             }
             String line = answer.print(stations);
             clock.lap("finish");
-            clock.print("%,d rows, %d stations, %,d rows read again, %.0f ms waiting for the file".formatted(answer.rows(), stations.size(), before, waited / 1e6));
+            clock.print("%,d rows, %d stations, %,d rows read again, %.0f ms waiting for the file, %d readers".formatted(answer.rows(), stations.size(), before, waited / 1e6, readers.getCorePoolSize()));
             return line;
         }
     }

@@ -14,4 +14,6 @@ if [ -z "$NO_CACHE" ] && [ $# -eq 1 ]; then
     fi
     [ -e "$cache" ] && options=(-XX:AOTCache="$cache" "${options[@]}")
 fi
+# memcpy writes past the caches from this size on (see Memcpy)
+export GLIBC_TUNABLES=${GLIBC_TUNABLES-glibc.cpu.x86_non_temporal_threshold=0x20000:glibc.cpu.x86_rep_movsb_threshold=0x7fffffff}
 exec "$java" "${options[@]}" onebrc.Main "$@"
