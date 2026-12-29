@@ -32,7 +32,7 @@ The [One Billion Row Challenge](https://github.com/gunnarmorling/1brc) with [Tor
 | thomaswue, 64 threads | 0.24 s | 0.58 s |
 | thomaswue, 8 cores (one thread each) | 0.67 s | 1.91 s |
 
-So with the file in host memory the CPU entry is faster, except at 10,000 stations on 8 cores of the AMD machine: bringing 13.8 GB over the bus of the RTX 4090 machine takes 0.70 s on its own (19.8 GB/s measured). Once the text is in GPU memory, counting it takes a few hundredths of a second.
+So with the file in host memory the CPU entry is faster, except at 10,000 stations on 8 cores of the AMD machine: bringing 13.8 GB over the bus of the RTX 4090 machine takes 0.70 s on its own (19.8 GB/s measured). Once the text is in GPU memory, counting it takes 16 to 140 ms.
 
 ## Design
 
@@ -94,11 +94,11 @@ A name that the sample missed costs time, not correctness: the kernel counts suc
 
 ## What it gave TornadoVM
 
-- Bit intrinsics: `numberOfTrailingZeros`, `numberOfLeadingZeros` and `bitCount` become GPU instructions on CUDA, HIP, OpenCL and Metal. The kernel goes from 18.7 to 16.3 ms:
+- Bit intrinsics ([#1551](https://github.com/beehive-lab/TornadoVM/pull/1551)): `numberOfTrailingZeros`, `numberOfLeadingZeros` and `bitCount` become GPU instructions on CUDA, HIP, OpenCL and Metal. The kernel goes from 18.7 to 16.3 ms:
 
   ![Before and after the patch](docs/patch.gif)
 
-- A bug fix: `transferToHost` of an array that a graph consumes from another one and only reads was dropped without an error, and the host kept the old values.
+- A bug fix ([#1552](https://github.com/beehive-lab/TornadoVM/pull/1552)): `transferToHost` of an array that a graph consumes from another one and only reads was dropped without an error, and the host kept the old values.
 
 ## Two experiments with jitNN
 
