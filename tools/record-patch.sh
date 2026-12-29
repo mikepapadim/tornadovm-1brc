@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# What docs/bits.gif shows. Needs target/classpath-base (develop) and target/classpath-dev (develop and the patch).
+# What docs/patch.gif shows. Needs target/classpath-base (develop) and target/classpath-dev (develop and the patch).
 cd "$(dirname "$0")/.."
 file=${1:?file} answer=${2:?answer of the CPU entry}
 bold=$'\e[1m' green=$'\e[32m' dim=$'\e[2m' off=$'\e[0m'
