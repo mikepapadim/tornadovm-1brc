@@ -49,7 +49,8 @@ final class Kernels {
      * and added to the global totals once, at the end; the others are counted in a global
      * {@code [station][temperature]} histogram.
      *
-     * @param range     first and last (exclusive) byte to read; the last one follows a newline
+     * @param range     the byte where the first tile starts, the end of the text (it follows a newline), and
+     *                  the byte that starts a row without a newline before it, or -1
      * @param heads     two words per slot: the first 16 bytes of the name and its semicolon
      * @param ids       station number + 1 per slot, 0 for a free slot
      * @param names     NAME_WORDS words per station
@@ -71,16 +72,16 @@ final class Kernels {
         }
         context.localBarrier();
 
-        long begin = range.get(0);
         long end = range.get(1);
-        long tile = begin + ((long) context.groupIdx * tiles * lanes + lane) * stripe;
+        long rowStart = range.get(2);
+        long tile = range.get(0) + ((long) context.groupIdx * tiles * lanes + lane) * stripe;
         int unknown = 0;
         // The vote also keeps the 32 lanes of a warp together from tile to tile. Left alone they drift apart
         // after the branches below, no longer load neighbouring bytes at the same time, and take twice as long.
         for (int t = 0; t < tiles && context.simdAny(tile < end); t++) {
             long at = tile;
             long stop = Math.min(at + stripe, end);
-            if (at > begin && at < end) { // the first row that starts here follows the first newline from the byte before
+            if (at != rowStart && at < end) { // the first row that starts here follows the first newline from the byte before
                 at--;
                 long hit = find(word(text, at), NEWLINES);
                 while (hit == 0) {
@@ -190,6 +191,12 @@ final class Kernels {
     /** Uses the text, so that the graph that uploads it also owns it. */
     static void touch(KernelContext context, ByteArray text, IntArray histogram) {
         histogram.set(context.globalIdx, text.get(context.globalIdx));
+    }
+
+    /** Uses the name table, so that the graph that uploads it also owns it. */
+    static void touchTable(KernelContext context, LongArray heads, IntArray ids, LongArray names) {
+        int i = context.globalIdx;
+        ids.set(i, ids.get(i) + (int) (heads.get(i) - heads.get(i)) + (int) (names.get(i) - names.get(i)));
     }
 
     static void clearTotals(KernelContext context, LongArray totals) {

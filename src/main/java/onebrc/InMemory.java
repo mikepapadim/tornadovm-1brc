@@ -33,7 +33,7 @@ final class InMemory {
             // the kernel loads whole words, so the last rows are the host's: it never reads past the file
             long end = HostRows.rowStart(mapped, 0, Math.max(0, size - TAIL), size);
             ByteArray text = ByteArray.wrap(mapped);
-            LongArray range = LongArray.fromElements(0, end);
+            LongArray range = LongArray.fromElements(0, end, 0);
             LongArray lines = new LongArray(4 * Stations.MOST);
             IntArray histogram = new IntArray(Stations.MOST * Kernels.TEMPERATURES);
             IntArray misses = new IntArray(1);
